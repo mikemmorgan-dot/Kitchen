@@ -115,6 +115,92 @@ function parseNutrition(n = {}) {
   };
 }
 
+// ---------- HTML fallback, for posts with no Recipe JSON-LD ----------
+
+const ING_HEAD  = /\bingredients?\b/i;
+const STEP_HEAD = /\b(instructions?|directions?|method|preparation|steps)\b/i;
+// An ingredient line almost always opens with an amount. Seasonings are the
+// standard exception, so they are allowed through by name.
+const QTY_START = /^\s*(?:[\d½¼¾⅓⅔⅛⅜⅝⅞]|a |an |one |two |three |four |half |salt|pepper|freshly|kosher|sea salt|olive oil|to taste)/i;
+
+// Older posts bold a line instead of using a real heading element:
+// <p><strong>Coconut Rice Ingredients</strong></p>
+function isHeadingEl($, el) {
+  const tag = (el.tagName || "").toLowerCase();
+  if (/^h[1-6]$/.test(tag)) return true;
+  if (tag !== "p") return false;
+  const $el = $(el);
+  const bold = $el.children("strong, b");
+  return bold.length === 1 && bold.text().trim() === $el.text().trim() && bold.text().trim().length > 0;
+}
+
+function scrapeRecipeFromHtml($, sourceUrl = "") {
+  const root = $(".entry-content, article .post-content, article, main").first();
+  const scope = root.length ? root : $("body");
+
+  let mode = null;
+  const ingredients = [], steps = [], blocks = [];
+  scope.find("h1,h2,h3,h4,h5,h6,p,li").each((_, el) => {
+    const text = $(el).text().replace(/\s+/g, " ").trim();
+    if (!text) return;
+    blocks.push(text);
+    if (isHeadingEl($, el)) {
+      // A heading that is neither ingredients nor method closes the block, so
+      // sidebars like "Save This Recipe" cannot leak into the list.
+      mode = ING_HEAD.test(text) ? "ing" : STEP_HEAD.test(text) ? "step" : null;
+      return;
+    }
+    if (mode === "ing") {
+      if (text.length > 160) return;        // a paragraph, not an ingredient
+      if (ingredients.length < 60) ingredients.push(text);
+    } else if (mode === "step") {
+      if (text.length < 8) return;
+      if (steps.length < 40) steps.push(text);
+    }
+  });
+
+  // Refuse anything that does not read like a real ingredient list.
+  if (ingredients.length < 3 || !steps.length) return null;
+  const quantified = ingredients.filter((l) => QTY_START.test(l)).length;
+  if (quantified / ingredients.length < 0.5) return null;
+
+  // Join block by block. cheerio's text() runs adjacent elements together
+  // ("2-3Total Time:"), which destroys the word boundaries these patterns need.
+  const bodyText = blocks.join(" | ");
+  const RANGE = "(\\d{1,3}(?:\\s*[-\u2013to]+\\s*\\d{1,3})?)";
+  const servMatch = bodyText.match(new RegExp("\\bservings?\\b\\s*:?\\s*" + RANGE, "i"))
+                 || bodyText.match(new RegExp("\\byields?\\b\\s*:?\\s*" + RANGE, "i"));
+  const totalMatch = bodyText.match(
+    /\btotal time\b\s*:?\s*(?:approx\.?|about|roughly)?\s*(\d+\s*(?:hours?|hrs?|minutes?|mins?)(?:\s*\d+\s*(?:minutes?|mins?))?)/i);
+
+  let blog = null;
+  try { blog = new URL(sourceUrl).hostname.replace(/^www\./, "").split(".")[0]; } catch {}
+
+  const ogTitle = $('meta[property="og:title"]').attr("content");
+  const title = stripTags((ogTitle || $("h1").first().text() || "").split(/\s+[-|–]\s+/)[0].trim());
+  if (!title) return null;
+
+  return {
+    title,
+    blog,
+    author: null,
+    source_url: sourceUrl,
+    image: $('meta[property="og:image"]').attr("content") || null,
+    description: null,
+    // "Servings: 2-3" -> servings 2 (matching num() on JSON-LD yields), but keep
+    // the stated range so the card can show what the author actually wrote.
+    servings: servMatch ? Number(String(servMatch[1]).match(/\d+/)[0]) : null,
+    yield_text: servMatch ? servMatch[1].replace(/\s+/g, "") : null,
+    times: { prep: null, cook: null, total: totalMatch ? totalMatch[1].trim() : null },
+    ingredients,
+    instructions: [{ name: null, steps }],
+    nutrition: parseNutrition({}),   // blank, so the estimator fills it in later
+    video: null,
+    rating: null,
+    parsed_from: "html",             // not JSON-LD — handy when a record looks odd
+  };
+}
+
 // ---------- main entry points ----------
 
 export function parseRecipeFromHtml(html, sourceUrl = "") {
@@ -133,6 +219,13 @@ export function parseRecipeFromHtml(html, sourceUrl = "") {
   });
 
   if (!recipe) {
+    // Posts written before the blog adopted a recipe plugin carry no Recipe
+    // JSON-LD at all — they are prose with bolded section headings. Rather
+    // than fail outright, read the HTML; the scraper refuses unless what it
+    // finds genuinely looks like an ingredient list, so a miss stays a miss
+    // instead of becoming a junk recipe.
+    const scraped = scrapeRecipeFromHtml($, sourceUrl);
+    if (scraped) return scraped;
     throw new Error("No schema.org Recipe JSON-LD found on this page.");
   }
 

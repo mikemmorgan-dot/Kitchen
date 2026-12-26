@@ -531,9 +531,20 @@ const FEED_BLOGS = ["skinnytaste.com","eatingbirdfood.com","themediterraneandish
 
 const SKIP_CATS = /dessert|sweets?\b|treats?\b|baking|snacks?\b|drinks?\b|beverage|cocktail|condiment|sauces?\b|dips?\b|dressing/i;
 const DESSERT_RX = /\b(ice cream|sorbet|gelato|popsicles?|cupcakes?|cakes?|cookies?|brownies?|blondies?|fudge|frosting|icing|candy|truffles?|donuts?|doughnuts?|cheesecake|puddings?|cobbler|crumble|macarons?|meringue|s'?mores|pies?)\b/i;
-const DESSERT_OK = /\b(crab|salmon|fish|potato|rice|corn|zucchini|quinoa) cakes?\b|pot pies?|shepherd'?s pie|tamale pie|pancakes?/i;
+const DESSERT_OK = /\b(crab|salmon|fish|potato|rice|corn|zucchini|quinoa) cakes?\b|pot pies?|shepherd'?s pie|tamale pie|pancakes?|spanakopita|\b(spinach|meat|chicken|beef|cottage|fish|steak|cheese) pie\b/i;
 const DRINK_RX   = /\b(smoothies?|milkshakes?|shakes?|juice|lattes?|lemonade|cocktails?|mocktails?|margaritas?|iced tea|hot chocolate)\b/i;
-const CONDIMENT_RX = /\b(dip|sauce|dressing|aioli|marinade|salsa|hummus|syrup|jam|jelly|relish|chutney|seasoning|pesto|tzatziki|guacamole|mayo|mayonnaise|butter|compound butter|glaze|rub|vinaigrette|spread)s?\b/i;
+const CONDIMENT_RX = /\b(dip|sauce|dressing|aioli|marinade|salsa|hummus|syrup|jam|jelly|relish|chutney|seasoning|pesto|tzatziki|guacamole|mayo|mayonnaise|butter|compound butter|glaze|rub|vinaigrette|spread|confit|compote|curd|preserve|pickle|brine|paste)s?\b/i;
+// Party food is not a meal, and the app has no course for it, so it would
+// otherwise land in dinner — a brie tree and a salad wreath among the roasts.
+const APPETIZER_RX = /\b(appetiser|appetizer|hors d'?oeuvre|canap[eé]|charcuterie|crudit[eé]|wreath|cheese board|grazing board|snack board|party platter|christmas tree|veggie tray|snack tray)s?\b/i;
+// Titles often open with filler that pushes the real name past the word count
+// used to spot a condiment: "How to Make Garlic Confit" is five words, so the
+// head noun never got checked.
+const TITLE_FILLER_RX = /^(how to make|how to|the best|best ever|best|easy|quick|simple|homemade|classic|perfect|my favou?rite|favou?rite)\s+/i;
+// A joining word means the condiment is an accompaniment, not the dish itself:
+// "Salmon with Basil Sauce" is dinner, "Bang Bang Sauce" is a condiment. Without
+// this the four-word rule threw out real meals.
+const JOINER_RX = /\b(with|and|over|on|in|topped|served|plus|for)\b/i;
 
 // Decide whether a post is a real MEAL for the app. Returns a reason string
 // if it should be skipped, or null if it's a keeper.
@@ -543,11 +554,14 @@ function unwantedRecipe(title, cats) {
   const c = (cats || []).filter(Boolean).join(" ").toLowerCase();
   if (SKIP_CATS.test(c)) return "category";
   if (DESSERT_RX.test(t) && !DESSERT_OK.test(t)) return "dessert";
+  if (APPETIZER_RX.test(t)) return "appetizer";
   if (DRINK_RX.test(t) && !/breakfast|brunch/.test(c)) return "drink"; // smoothies allowed as breakfast only
   // condiments: short titles whose HEAD NOUN is the condiment ("Bang Bang Sauce"),
   // not dishes that merely mention one ("Shrimp Pasta in Light Tomato Sauce")
-  const words = t.replace(/\(.*?\)/g, "").replace(/ recipe$/,"").trim().split(/\s+/);
-  if (words.length <= 4 && CONDIMENT_RX.test(words[words.length - 1] || "")) return "condiment";
+  const words = t.replace(/\(.*?\)/g, "").replace(/ recipe$/,"").replace(TITLE_FILLER_RX, "").trim().split(/\s+/);
+  if (words.length <= 4
+      && !JOINER_RX.test(words.slice(0, -1).join(" "))
+      && CONDIMENT_RX.test(words[words.length - 1] || "")) return "condiment";
   return null;
 }
 function feedCourse(cats) {
@@ -680,12 +694,28 @@ app.all("/api/discover", async (req, res) => {
 // Some blogs (e.g. fufuskitchen) don't publish nutrition facts. Rather than
 // showing blanks, approximate per-serving values from the ingredient list and
 // flag them as estimates so nothing is passed off as the blog's own numbers.
+// A recipe that doesn't state its servings gets divided by an assumed 4. That
+// is right for a weeknight dinner and wrong for a sharing platter: a brie,
+// prosciutto and pear wreath came out at 1114 cal and 52 g "per serving".
+// The denominator matters as much as the ingredients, so when it was guessed
+// and the result is implausible for one plate, the guess was wrong — publish
+// nothing rather than a number built on it.
+const ASSUMED_SERVINGS = 4;
+const PLATE_CAL_CEILING = 800;   // the 12 affected recipes split cleanly: 1114/962/850 vs 599 and below
+function estimateForRecipe(estimateNutrition, rec) {
+  const stated = Number(rec && rec.servings);
+  const known = stated > 0;
+  const est = estimateNutrition(rec.ingredients || [], known ? stated : ASSUMED_SERVINGS);
+  if (est && !known && est.calories > PLATE_CAL_CEILING) return null;
+  return est;
+}
+
 async function withEstimatedNutrition(rec) {
   try {
     if (!rec || !Array.isArray(rec.ingredients) || !rec.ingredients.length) return rec;
     const { estimateNutrition, needsNutrition } = await import("./nutrition-estimator.js");
     if (!needsNutrition(rec)) return rec;
-    const est = estimateNutrition(rec.ingredients, rec.servings || 4);
+    const est = estimateForRecipe(estimateNutrition, rec);
     if (est) { rec.nutrition = { ...(rec.nutrition || {}), ...est }; rec.nutrition_estimated = true; }
   } catch (e) { console.error("[nutrition-est]", e.message); }
   return rec;
@@ -702,7 +732,7 @@ app.all("/api/estimate-nutrition", async (req, res) => {
   let filled = 0, skipped = 0, cleared = 0;
   for (const r of Object.values(discovered)) {
     if (force ? !r.nutrition_estimated : !needsNutrition(r)) continue;
-    const est = estimateNutrition(r.ingredients || [], r.servings || 4);
+    const est = estimateForRecipe(estimateNutrition, r);
     if (est) { r.nutrition = { ...(r.nutrition || {}), ...est }; r.nutrition_estimated = true; filled++; }
     else if (force) {
       // The fixed estimator refuses to put a number on this one, but an old
